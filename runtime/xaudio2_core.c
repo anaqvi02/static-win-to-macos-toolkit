@@ -1,11 +1,12 @@
 #include "runtime.h"
 #include <AudioToolbox/AudioToolbox.h>
+#include <math.h>
 #include <pthread.h>
 
 #define XA_OUTPUT_RATE       48000
 #define XA_OUTPUT_CHANNELS   2
-#define XA_AQ_NUM_BUFFERS    3
-#define XA_AQ_BUFFER_FRAMES  1024
+#define XA_AQ_NUM_BUFFERS    4
+#define XA_AQ_BUFFER_FRAMES  2048
 #define XA_MAX_VOICES        64
 #define XA_MAX_BUF_META      256
 #define XA_INIT_RING_FRAMES  65536
@@ -48,6 +49,8 @@ typedef struct XA2Obj {
     size_t    ring_write;
     size_t    ring_count;
     double    read_frac;
+    float     last_l;
+    float     last_r;
 
     // Submitted buffer queue for GetState
     XA2BufMeta meta[XA_MAX_BUF_META];
@@ -135,7 +138,14 @@ static void xa_aq_callback(void *user_data, AudioQueueRef aq, AudioQueueBufferRe
         if (!(step > 0.0)) step = 1.0;
 
         for (uint32_t f = 0; f < out_frames; f++) {
-            if (v->ring_count == 0) break;
+            if (v->ring_count == 0) {
+                // Smoothly decay last sample on underrun to avoid hard pop/crackle
+                v->last_l *= 0.96f;
+                v->last_r *= 0.96f;
+                out[f * 2 + 0] += v->last_l * vol;
+                out[f * 2 + 1] += v->last_r * vol;
+                continue;
+            }
 
             size_t i0 = v->ring_read;
             size_t i1 = (v->ring_count > 1) ? ((i0 + 1) % v->ring_cap) : i0;
@@ -143,6 +153,10 @@ static void xa_aq_callback(void *user_data, AudioQueueRef aq, AudioQueueBufferRe
 
             float l = v->ring[i0 * 2 + 0] + (v->ring[i1 * 2 + 0] - v->ring[i0 * 2 + 0]) * t;
             float r = v->ring[i0 * 2 + 1] + (v->ring[i1 * 2 + 1] - v->ring[i0 * 2 + 1]) * t;
+            if (!isfinite(l)) l = 0.0f;
+            if (!isfinite(r)) r = 0.0f;
+            v->last_l = l;
+            v->last_r = r;
 
             out[f * 2 + 0] += l * vol;
             out[f * 2 + 1] += r * vol;
@@ -168,8 +182,9 @@ static void xa_aq_callback(void *user_data, AudioQueueRef aq, AudioQueueBufferRe
 
     for (uint32_t i = 0; i < out_frames * XA_OUTPUT_CHANNELS; i++) {
         float s = out[i];
-        if (s > 1.0f) s = 1.0f;
-        else if (s < -1.0f) s = -1.0f;
+        if (!isfinite(s)) s = 0.0f;
+        // Soft-knee limiter avoids harsh digital clipping buzz when voices sum > 1.0
+        if (s > 0.9f || s < -0.9f) s = tanhf(s);
         out[i] = s;
     }
 
@@ -325,6 +340,8 @@ static void xa_create_mastering_voice(CPUState *s) {
 static void xa_voice_set_volume(CPUState *s) {
     XA2Obj *v = arg_ptr(s, 0);
     float vol = s->xmm[1].f32[0];
+    if (!isfinite(vol) || vol < 0.0f) vol = 0.0f;
+    if (vol > 4.0f) vol = 4.0f;
     if (v && v->lock_init) {
         pthread_mutex_lock(&v->lock);
         v->volume = vol;
@@ -441,6 +458,8 @@ static void xa_source_submit_buffer(CPUState *s) {
                 memcpy(&l, fp, 4);
                 if (ch >= 2) memcpy(&r, fp + 4, 4);
                 else r = l;
+                if (!isfinite(l)) l = 0.0f;
+                if (!isfinite(r)) r = 0.0f;
             } else if (!is_float && bits == 16) {
                 int16_t s0 = 0, s1 = 0;
                 memcpy(&s0, fp, 2);
