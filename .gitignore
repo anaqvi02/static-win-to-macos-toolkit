@@ -1,0 +1,12 @@
+.DS_Store
+*.o
+*.exe
+*.bin
+*.dxbc
+*.dxil
+*.metallib
+*.icns
+*.app/
+gen/
+obj/
+__pycache__/
