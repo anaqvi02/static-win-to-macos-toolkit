@@ -27,10 +27,25 @@ static void w_to_utf8(const uint16_t *w, char *out, size_t max_out) {
     size_t i = 0, o = 0;
     if (!w || max_out == 0) { if (max_out) out[0] = 0; return; }
     while (w[i] && o + 1 < max_out) {
-        out[o++] = (w[i] < 128) ? (char)w[i] : '?';
+        char c = (w[i] < 128) ? (char)w[i] : '?';
+        if (c == '\\') c = '/';
+        out[o++] = c;
         i++;
     }
     out[o] = 0;
+}
+
+static void ensure_parent_dirs(const char *path) {
+    char tmp[512];
+    strncpy(tmp, path, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = 0;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
 }
 
 static void utf8_to_w(const char *s, uint16_t *out, size_t max_out) {
@@ -396,6 +411,7 @@ static void k_CreateFileW(CPUState *s) {
     else flags = O_RDONLY;
     if (disp == 2) flags |= O_CREAT | O_TRUNC;
     else if (disp == 4) flags |= O_CREAT;
+    if (flags & O_CREAT) ensure_parent_dirs(path);
     int fd = open(path, flags, 0644);
     if (fd < 0) {
         rt_set_last_error(2);

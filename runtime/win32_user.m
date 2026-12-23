@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <unistd.h>
+#include <pthread.h>
 #include "runtime.h"
 
 @class AWWindowDelegate;
@@ -10,6 +11,7 @@ static CAMetalLayer *g_metal_layer = nil;
 static AWWindowDelegate *g_window_delegate = nil;
 static int g_should_quit = 0;
 static uint8_t g_key_state[256];
+static pthread_mutex_t g_key_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void *aw_get_metal_layer(void) { return (__bridge void *)g_metal_layer; }
 void *aw_get_nswindow(void) { return (__bridge void *)g_window; }
@@ -127,12 +129,14 @@ static uint8_t aw_macos_keycode_to_vk(unsigned short keyCode) {
 
 static void aw_set_vk_state(uint8_t vk, int down) {
     if (vk == 0) return;
+    pthread_mutex_lock(&g_key_lock);
     if (down) {
         if (!(g_key_state[vk] & 0x80)) g_key_state[vk] ^= 0x01;
         g_key_state[vk] |= 0x80;
     } else {
         g_key_state[vk] &= ~0x80;
     }
+    pthread_mutex_unlock(&g_key_lock);
 }
 
 static void aw_handle_key_event(NSEvent *ev) {
@@ -174,7 +178,9 @@ static void aw_handle_key_event(NSEvent *ev) {
                 aw_set_vk_state(vk, (g_key_state[vk] & 0x80) ? 0 : 1);
             }
         } else if (vk == 0x14) {
+            pthread_mutex_lock(&g_key_lock);
             g_key_state[0x14] = capsOn ? (0x80 | 0x01) : 0x00;
+            pthread_mutex_unlock(&g_key_lock);
         }
     }
 }
@@ -200,7 +206,9 @@ static void aw_handle_key_event(NSEvent *ev) {
 
 - (void)windowDidResignKey:(NSNotification *)notification {
     (void)notification;
+    pthread_mutex_lock(&g_key_lock);
     memset(g_key_state, 0, sizeof(g_key_state));
+    pthread_mutex_unlock(&g_key_lock);
 }
 @end
 
@@ -256,7 +264,11 @@ static void u_GetWindowPlacement(CPUState *s) {
 static void u_SetWindowPlacement(CPUState *s) { (void)s; ret_u64(s, 1); }
 static void u_GetKeyboardState(CPUState *s) {
     uint8_t *out = arg_ptr(s, 0);
-    if (out) memcpy(out, g_key_state, 256);
+    if (out) {
+        pthread_mutex_lock(&g_key_lock);
+        memcpy(out, g_key_state, 256);
+        pthread_mutex_unlock(&g_key_lock);
+    }
     ret_u64(s, 1);
 }
 static void u_GetCursorPos(CPUState *s) {

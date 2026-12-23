@@ -8,6 +8,12 @@
 
 extern void *aw_get_metal_layer(void);
 
+#define MAX_PSO_VARIANTS 8
+typedef struct {
+    uint32_t fmt;
+    CFTypeRef pso;
+} PSOVariant;
+
 typedef struct {
     uint64_t *vtbl;
     uint32_t ref_count;
@@ -17,6 +23,8 @@ typedef struct {
     // Metal backing
     CFTypeRef mtl_obj;        // MTLBuffer / MTLTexture / MTLRenderPipelineState / MTLSamplerState
     CFTypeRef mtl_array_view; // cached 1-slice MTLTextureType2DArray view for IRConverter shaders
+    PSOVariant pso_variants[MAX_PSO_VARIANTS];
+    int pso_variant_count;
     uint32_t res_dim;    // 1=buffer, 3=texture2d
     uint32_t res_width;
     uint32_t res_height;
@@ -346,8 +354,10 @@ static id<MTLRenderCommandEncoder> begin_render_pass(id<MTLTexture> tex, MTLLoad
 
 static id<MTLRenderPipelineState> get_or_compile_pso(COMObj *pso, MTLPixelFormat rt_fmt) {
     if (!pso || !g_mtl_device || pso->vs_idx < 0 || pso->ps_idx < 0) return nil;
-    if (pso->mtl_obj && pso->mtl_format == (uint32_t)rt_fmt) {
-        return (__bridge id<MTLRenderPipelineState>)pso->mtl_obj;
+    for (int i = 0; i < pso->pso_variant_count; i++) {
+        if (pso->pso_variants[i].fmt == (uint32_t)rt_fmt && pso->pso_variants[i].pso) {
+            return (__bridge id<MTLRenderPipelineState>)pso->pso_variants[i].pso;
+        }
     }
     id<MTLFunction> vf = g_mtl_shaders[pso->vs_idx];
     id<MTLFunction> ff = g_mtl_shaders[pso->ps_idx];
@@ -386,6 +396,11 @@ static id<MTLRenderPipelineState> get_or_compile_pso(COMObj *pso, MTLPixelFormat
     NSError *err = nil;
     id<MTLRenderPipelineState> rps = [g_mtl_device newRenderPipelineStateWithDescriptor:rpd error:&err];
     if (rps) {
+        if (pso->pso_variant_count < MAX_PSO_VARIANTS) {
+            pso->pso_variants[pso->pso_variant_count].fmt = (uint32_t)rt_fmt;
+            pso->pso_variants[pso->pso_variant_count].pso = (__bridge_retained CFTypeRef)rps;
+            pso->pso_variant_count++;
+        }
         if (!pso->mtl_obj) {
             pso->mtl_obj = (__bridge_retained CFTypeRef)rps;
             pso->mtl_format = (uint32_t)rt_fmt;
@@ -819,32 +834,29 @@ static void fill_tlab_buffer(id<MTLRenderCommandEncoder> enc, int shader_idx, in
                 [enc useResource:g_dummy_cbv usage:MTLResourceUsageRead stages:is_vertex ? MTLRenderStageVertex : MTLRenderStageFragment];
             }
         } else if (e->type == AW_BIND_SRV) {
+            COMObj *srv_obj = NULL;
             id<MTLTexture> tex = g_dummy_tex;
             if (e->slot < MAX_SRV_SLOTS && g_cmd.srv_res[e->slot] && g_cmd.srv_res[e->slot]->mtl_obj && g_cmd.srv_res[e->slot]->res_dim == 3) {
-                tex = (__bridge id<MTLTexture>)g_cmd.srv_res[e->slot]->mtl_obj;
+                srv_obj = g_cmd.srv_res[e->slot];
+                tex = (__bridge id<MTLTexture>)srv_obj->mtl_obj;
             } else if (g_cmd.root_table_set[0]) {
                 DescSlot *d = find_desc(g_cmd.root_table[0] + (uint64_t)e->slot * 32);
                 if (d && d->res && d->res->mtl_obj && d->res->res_dim == 3) {
-                    tex = (__bridge id<MTLTexture>)d->res->mtl_obj;
+                    srv_obj = d->res;
+                    tex = (__bridge id<MTLTexture>)srv_obj->mtl_obj;
                 }
             }
-            if (tex && tex != g_dummy_tex && e->slot < MAX_SRV_SLOTS && g_cmd.srv_res[e->slot] && g_cmd.srv_res[e->slot]->mtl_obj == (__bridge CFTypeRef)tex) {
-                if (!g_cmd.srv_res[e->slot]->mtl_array_view) {
+            if (srv_obj && tex && tex != g_dummy_tex) {
+                if (!srv_obj->mtl_array_view) {
                     id<MTLTexture> av = [tex newTextureViewWithPixelFormat:tex.pixelFormat
                                                                textureType:MTLTextureType2DArray
                                                                     levels:NSMakeRange(0, 1)
                                                                     slices:NSMakeRange(0, 1)];
-                    if (av) g_cmd.srv_res[e->slot]->mtl_array_view = (__bridge_retained CFTypeRef)av;
+                    if (av) srv_obj->mtl_array_view = (__bridge_retained CFTypeRef)av;
                 }
-                if (g_cmd.srv_res[e->slot]->mtl_array_view) {
-                    tex = (__bridge id<MTLTexture>)g_cmd.srv_res[e->slot]->mtl_array_view;
+                if (srv_obj->mtl_array_view) {
+                    tex = (__bridge id<MTLTexture>)srv_obj->mtl_array_view;
                 }
-            } else if (tex && tex != g_dummy_tex && tex.textureType == MTLTextureType2D) {
-                // Fallback for descriptor-table entries beyond srv_res cache
-                tex = [tex newTextureViewWithPixelFormat:tex.pixelFormat
-                                             textureType:MTLTextureType2DArray
-                                                  levels:NSMakeRange(0, 1)
-                                                  slices:NSMakeRange(0, 1)];
             }
             dst->gpu_va = 0;
             dst->tex_view_id = tex.gpuResourceID._impl;
